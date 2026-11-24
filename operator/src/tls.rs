@@ -461,3 +461,268 @@ pub fn registration_tls_args() -> [String; 4] {
         format!("{TLS_DIR}/tls.key"),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use http::{Method, Request, StatusCode};
+    use k8s_openapi::ByteString;
+    use k8s_openapi::api::apps::v1::DeploymentStatus;
+    use kube::api::ObjectList;
+    use kube::client::Body;
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::{PKey, PKeyRef, Private};
+    use openssl::x509::{X509, X509Name};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use trusted_cluster_operator_lib::MachineStatus;
+    use trusted_cluster_operator_test_utils::mock_client::*;
+
+    /// Returns a short-lived test certificate for the given name and key.
+    /// Signs with the optional issuer and its key, or self-signs when absent.
+    fn certificate(
+        name: &str,
+        key: &PKeyRef<Private>,
+        issuer: Option<(&X509, &PKeyRef<Private>)>,
+    ) -> X509 {
+        let mut subject = X509Name::builder().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_subject_name(&subject).unwrap();
+        let (issuer_name, signing_key) = issuer
+            .map(|(cert, key)| (cert.subject_name(), key))
+            .unwrap_or((&subject, key));
+        cert.set_issuer_name(issuer_name).unwrap();
+        cert.set_pubkey(key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.sign(signing_key, MessageDigest::null()).unwrap();
+        cert.build()
+    }
+
+    /// Returns a named TLS Secret fixture with a generated key and self-signed
+    /// certificate to use as both the leaf and CA.
+    fn source_secret(name: &str) -> Secret {
+        let key = PKey::generate_ed25519().unwrap();
+        let cert = certificate(name, &key, None).to_pem().unwrap();
+        let data = BTreeMap::from([
+            ("ca.crt".to_string(), ByteString(cert.clone())),
+            ("tls.crt".to_string(), ByteString(cert)),
+            (
+                "tls.key".to_string(),
+                ByteString(key.private_key_to_pem_pkcs8().unwrap()),
+            ),
+        ]);
+        Secret {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                resource_version: Some("9".to_string()),
+                ..Default::default()
+            },
+            data: Some(data),
+            type_: Some("kubernetes.io/tls".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Returns a test TEC with Trustee TLS configured and its matching owner
+    /// reference for building related fixtures.
+    fn cluster_and_owner() -> (TrustedExecutionCluster, OwnerReference) {
+        let mut cluster = dummy_cluster();
+        cluster.spec.trustee_secret = Some("configured-tls".to_string());
+        let owner = operator::generate_owner_reference(&cluster).unwrap();
+        (cluster, owner)
+    }
+
+    /// Returns a fully rolled-out Deployment fixture for the given Deployment
+    /// and container names, mounted Secret, and optional TLS revision.
+    fn test_deployment(
+        name: &str,
+        container: &str,
+        secret: &str,
+        revision: Option<String>,
+    ) -> Deployment {
+        let (volume, mount) = tls_volume(secret);
+        serde_json::from_value(json!({
+            "metadata": { "name": name, "generation": 2, "resourceVersion": "13" },
+            "spec": {
+                "selector": {},
+                "template": {
+                    "metadata": { "annotations": revision.map(|revision| BTreeMap::from([(TLS_REVISION, revision)])) },
+                    "spec": {
+                        "containers": [{ "name": container, "volumeMounts": [mount] }],
+                        "volumes": [volume]
+                    }
+                }
+            },
+            "status": { "observedGeneration": 2, "replicas": 1, "updatedReplicas": 1, "availableReplicas": 1 }
+        })).unwrap()
+    }
+
+    /// Returns a rolled-out Trustee Deployment fixture annotated with the
+    /// supplied active managed Secret's revision.
+    fn trustee_deployment(active: &Secret) -> Deployment {
+        test_deployment(
+            TRUSTEE_DEPLOYMENT,
+            TRUSTEE_CONTAINER,
+            MANAGED_TRUSTEE_TLS,
+            Some(trustee_revision(active).unwrap()),
+        )
+    }
+
+    /// Returns a managed Secret fixture for the source Secret and TEC owner,
+    /// with a resource version for testing API replacements.
+    fn managed_copy(source: &Secret, owner: &OwnerReference) -> Secret {
+        let mut active = managed_secret(Secret::default(), source, owner);
+        active.metadata.resource_version = Some("18".to_string());
+        active
+    }
+
+    /// Returns a Machine fixture for the supplied owner, with an installed
+    /// certificate hash when a CA is supplied.
+    fn machine(owner: &OwnerReference, ca: Option<&str>) -> Machine {
+        let mut machine = Machine::new(
+            "machine-1",
+            trusted_cluster_operator_lib::MachineSpec {
+                id: "1".to_string(),
+                provider_id: None,
+            },
+        );
+        machine.metadata.owner_references = Some(vec![owner.clone()]);
+        machine.status = ca.map(|ca| MachineStatus {
+            installed_certs: Some(vec![cert_hash(ca)]),
+            conditions: None,
+        });
+        machine
+    }
+
+    /// Serializes a fixture into a successful JSON response for the mock API.
+    fn to_json(value: &impl serde::Serialize) -> Result<String, StatusCode> {
+        Ok(serde_json::to_string(value).unwrap())
+    }
+
+    #[test]
+    fn test_stage_ca() {
+        let mut certs = TrusteeCerts::default();
+        let now = Utc::now();
+        let grace = 60;
+        let later = now + chrono::TimeDelta::seconds(15);
+        let staged_now = stage_ca(&mut certs, "old", "new", now, grace).unwrap();
+        assert_eq!(staged_now, Duration::from_secs(60));
+        let staged_later = stage_ca(&mut certs, "old", "new", later, grace).unwrap();
+        assert_eq!(staged_later, Duration::from_secs(45));
+        let deadline = now + chrono::TimeDelta::seconds(60);
+        let staged_over = stage_ca(&mut certs, "old", "new", deadline, grace).unwrap();
+        assert!(staged_over.is_zero());
+        certs.revoked_certs.push("alternate".to_string());
+        let staged_alternate = stage_ca(&mut certs, "old", "alternate", deadline, grace).unwrap();
+        assert_eq!(staged_alternate, Duration::from_secs(60));
+        assert_eq!(certs.machine_certs, ["old", "new", "alternate"]);
+        assert!(certs.revoked_certs.is_empty());
+    }
+
+    #[test]
+    fn test_revoke_other_certs() {
+        let mut certs = TrusteeCerts {
+            machine_certs: ["old", "new", "alternate"].map(str::to_string).to_vec(),
+            revoked_certs: Vec::new(),
+            want_cert: Some("alternate".to_string()),
+            want_since: Some(Utc::now().to_string()),
+        };
+        revoke_other_certs(&mut certs, "alternate");
+        assert_eq!(certs.machine_certs, ["alternate"]);
+        assert_eq!(certs.revoked_certs, ["old", "new"]);
+        assert_eq!(certs.want_cert, None);
+        assert_eq!(certs.want_since, None);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_trustee() {
+        let (cluster, owner) = cluster_and_owner();
+        let active = managed_copy(&source_secret("configured-tls"), &owner);
+        let desired = source_secret("configured-tls");
+        let deployment = trustee_deployment(&active);
+        let machines = ObjectList {
+            items: vec![machine(&owner, None)],
+            types: Default::default(),
+            metadata: Default::default(),
+        };
+        let state = (deployment, active, desired, machines);
+        let clos = move |req: Request<Body>, n| {
+            let (deployment, active, desired, machines) = state.clone();
+            async move {
+                match (req.method(), n) {
+                    (&Method::GET, 0) => to_json(&deployment),
+                    (&Method::GET, 1) => to_json(&active),
+                    (&Method::GET, 2) => Err(StatusCode::NOT_FOUND),
+                    (&Method::GET, 3) => to_json(&desired),
+                    (&Method::POST, 4) => {
+                        let map: ConfigMap =
+                            serde_json::from_str(&get_body_string(req).await).unwrap();
+                        to_json(&map)
+                    }
+                    (&Method::GET, 5) => to_json(&machines),
+                    _ => panic!("unexpected request {n}: {req:?}"),
+                }
+            }
+        };
+        count_check!(6, clos, |client| {
+            let (reason, _) = reconcile_trustee(&client, &cluster, &owner).await.unwrap();
+            assert_eq!(reason, CERTS_ADDING_NEW_REASON);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_registration() {
+        let name = "register-server";
+        let previous_secret = "new-tls";
+        let previous = source_secret(previous_secret);
+        let deployed_revision = tls_revision(&previous, previous_secret).unwrap();
+        let deployment = test_deployment(name, name, previous_secret, Some(deployed_revision));
+        let mut source = source_secret("new-tls");
+        source
+            .data
+            .as_mut()
+            .unwrap()
+            .insert("tls.key".to_string(), ByteString(b"invalid PEM".to_vec()));
+        let clos = move |req: Request<Body>, n| {
+            let deployment = deployment.clone();
+            let source = source.clone();
+            async move {
+                match (req.method(), n) {
+                    (&Method::GET, 0) => to_json(&deployment),
+                    (&Method::GET, 1) => {
+                        assert!(req.uri().path().ends_with("/secrets/new-tls"));
+                        to_json(&source)
+                    }
+                    (&Method::PATCH, 2) => {
+                        let patch: serde_json::Value =
+                            serde_json::from_str(&get_body_string(req).await).unwrap();
+                        let pod = &patch["spec"]["template"]["spec"];
+                        assert!(pod.get("containers").is_none());
+                        assert_eq!(pod["volumes"][0]["name"], "serving-tls");
+                        assert_eq!(pod["volumes"][0]["secret"]["secretName"], "new-tls");
+                        assert_eq!(
+                            patch["spec"]["template"]["metadata"]["annotations"][TLS_REVISION],
+                            tls_revision(&source, "new-tls").unwrap()
+                        );
+                        to_json(&deployment)
+                    }
+                    _ => panic!("unexpected request {n}: {req:?}"),
+                }
+            }
+        };
+        count_check!(3, clos, |client| {
+            reconcile_registration(&client, name, Some("new-tls"))
+                .await
+                .unwrap();
+        });
+    }
+}
